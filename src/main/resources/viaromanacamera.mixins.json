@@ -1,0 +1,27 @@
+{
+  "required": true,
+  "package": "com.fvue233.viaromanacamera.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "minVersion": "0.8",
+  "mixins": [
+    "BoatItemInvoker"
+  ],
+  "client": [
+    "TeleportMapScreenMixin",
+    "client.MinecraftMixin",
+    "client.ToastComponentMixin",
+    "client.KeyboardHandlerMixin",
+    "client.KeyboardInputMixin",
+    "client.CinematicPaceMixin",
+    "client.CameraMixin",
+    "client.MouseHandlerMixin",
+    "client.GameRendererMixin",
+    "client.EntityGravityMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "overwrites": {
+    "requireAnnotations": true
+  }
+}

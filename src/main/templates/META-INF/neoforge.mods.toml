@@ -1,0 +1,61 @@
+
+modLoader="javafml" #mandatory
+
+loaderVersion="${loader_version_range}" #mandatory
+
+license="${mod_license}"
+
+[[mods]] #mandatory
+
+modId="${mod_id}" #mandatory
+
+version="${mod_version}" #mandatory
+
+displayName="${mod_name}" #mandatory
+
+authors="Fvue233"
+
+description='''
+把 Via Romana 的直接传送改为电影视角：隐藏全部 GUI、沿 Via 路径锚点行走、8 种电影机位与独立 FOV、可切换行走/奔跑、黑边与提示开关、ESC 跳过；水路按背包是否有船动态切换乘船/游泳。
+
+配置文件 config/viaromanacamera-client.toml（cameraCount 只有 1 / 2 / 3 三档）：
+  cameraCount = 1  连续全程：玩家沿路径锚点从起点一路走到终点，机位每 10-15 秒随机切换
+  cameraCount = 2  开头 + 结尾两个镜头（起点一段、终点一段）
+  cameraCount = 3  自动：按路程长短随机分配 3-6 段（起点 + 终点 + 中间段）
+
+  showHints  右下角操作提示；letterbox  电影上下黑边。二者可由小键盘 3 / 2 切换，
+  切换结果写回 config，之后每次传送、重启游戏都保持该状态，不会每次重新弹出提示。
+
+指令（与 config 双向同步）：
+  /viaromanacamera                      查看当前模式与显示状态
+  /viaromanacamera cameraCount 1|2|3   切换模式并写回 config（短别名 /vrcamera）
+  /viaromanacamera hints on|off        永久显示 / 隐藏右下角提示
+  /viaromanacamera bars on|off         永久开启 / 关闭电影黑边
+'''
+
+[[mixins]]
+config="${mod_id}.mixins.json"
+
+#[[accessTransformers]]
+#file="META-INF/accesstransformer.cfg"
+
+[[dependencies.${mod_id}]] #optional
+    modId="neoforge" #mandatory
+    type="required" #mandatory
+    versionRange="[${neo_version},)" #mandatory
+    ordering="NONE"
+    side="BOTH"
+
+[[dependencies.${mod_id}]]
+    modId="minecraft"
+    type="required"
+    versionRange="${minecraft_version_range}"
+    ordering="NONE"
+    side="BOTH"
+
+[[dependencies.${mod_id}]]
+    modId="via_romana"
+    type="required"
+    versionRange="[2.2.3,)"
+    ordering="AFTER"
+    side="BOTH"
