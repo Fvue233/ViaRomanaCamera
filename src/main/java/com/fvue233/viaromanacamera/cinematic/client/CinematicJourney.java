@@ -15,6 +15,7 @@ import com.fvue233.viaromanacamera.cinematic.CinematicControlC2S;
 import com.fvue233.viaromanacamera.cinematic.CinematicShot;
 import com.fvue233.viaromanacamera.cinematic.CinematicStartC2S;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import dev.corgitaco.dataanchor.network.broadcast.PacketBroadcaster;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.CameraType;
@@ -49,11 +50,12 @@ import net.rasanovum.viaromana.teleport.TeleportHelper;
  * 玩家只会沿这条折线走，不再朝"镜头中心到下一中心"的直线乱走
  * （旧代码还把 yaw 写成 atan2(dx, dz)，X 轴镜像，实际是朝反方向走）。
  *
- * 模式（config cameraCount，1 / 2 / 3 三档）：
+ * 模式（config cameraCount，1 / 2 / 3 / 4 四档）：
  *   1  连续全程：玩家从头沿锚点连续走到终点，中途不瞬移；
  *      机位每 10-15 秒随机切换一次（机位池循环），全程有镜头覆盖。
  *   2  开头 + 结尾两段：切镜时通知服务端把玩家定位到该段的路径锚点。
  *   3  自动：按路程长短随机 3-6 段，切镜沿路径锚点定位。
+ *   4  自由相机：同样全程连续，但不切镜；Alt+鼠标调方向、Alt+滚轮调前后距离。
  *
  * 相机实现参考 Memory Atlas 的 AtlasCinema：机位预设、独立 FOV、瞄点前伸、
  * 视线遮挡检测、与玩家同源的渲染插值位置。
@@ -81,6 +83,39 @@ public final class CinematicJourney {
     private static final double SWIM_SURFACE_OFFSET = 0.42;
     /** 无重力下把玩家 Y 平滑拉向水面的系数，水面有落差时自然跟随，不硬瞬移 */
     private static final double SWIM_Y_LERP = 0.35;
+
+    // ---- 局部避障（仅陆地步行时生效，乘船 / 游泳交给原版物理）----
+    /** 前方 0.9~2.6 格开始探测：按 0.069 格/tick 约 30+ tick 提前量，足够把朝向转过去 */
+    private static final double AVOID_PROBE_MIN = 0.9;
+    private static final double AVOID_PROBE_MAX = 2.6;
+    private static final double AVOID_PROBE_STEP = 0.55;
+    /** 绕行偏航角（度）：起步 55°，随绕行推进收敛到 32°，绕过后自然回到路径方向 */
+    private static final float AVOID_TURN = 55.0F;
+    private static final float AVOID_TURN_MIN = 32.0F;
+    /** 一次绕行至少维持的 tick（约 2 秒，够横向让开一格宽的树干） */
+    private static final int AVOID_HOLD_TICKS = 40;
+    /** 前方连续畅通多少 tick 后可以提前结束绕行 */
+    private static final int AVOID_CLEAR_TICKS = 16;
+    /** 绕行方向也走不动时，卡住多少 tick 就换另一侧 */
+    private static final int AVOID_STALL_TICKS = 14;
+
+    // ---- 模式 4：自由相机（玩家手动控制机位）----
+    /** 相机与玩家的默认前后距离（格）及可调范围 */
+    private static final double FREE_DISTANCE_DEFAULT = 6.5;
+    private static final double FREE_DISTANCE_MIN = 2.0;
+    private static final double FREE_DISTANCE_MAX = 16.0;
+    /** 默认相对玩家行进方向的偏航 / 俯仰（度） */
+    private static final float FREE_YAW_DEFAULT = 22.0F;
+    private static final float FREE_PITCH_DEFAULT = 14.0F;
+    private static final float FREE_PITCH_MIN = -30.0F;
+    private static final float FREE_PITCH_MAX = 70.0F;
+    /** 鼠标每像素改变的角度、滚轮每格改变的距离 */
+    private static final double FREE_YAW_PER_PIXEL = 0.22;
+    private static final double FREE_PITCH_PER_PIXEL = 0.16;
+    private static final double FREE_DISTANCE_PER_SCROLL = 0.9;
+    /** 瞄点高度（玩家脚部往上）与固定 FOV */
+    private static final double FREE_AIM_HEIGHT = 1.15;
+    private static final float FREE_FOV = 60.0F;
 
     /**
      * 电影机位预设：{ahead, side, height, fov, lead, aimHeight}。
@@ -121,6 +156,8 @@ public final class CinematicJourney {
     private static BlockPos destinationPos;
     private static boolean letterbox = true;
     private static boolean showHints = true;
+    /** 自动镜头避障：相机被方块挡住时拉近到墙前（小键盘4 切换，config 持久化） */
+    private static boolean cameraAvoidance = true;
     private static boolean running = false;
     private static boolean hasBoat = false;
     private static float letterboxAmount = 1.0F;
@@ -159,6 +196,21 @@ public final class CinematicJourney {
     private static double lastJumpZ;
     /** 连续几乎不动的 tick 数 */
     private static int stallTicks;
+    /** 局部避障：当前绕行方向（-1 左 / +1 右 / 0 不绕行） */
+    private static int avoidSign;
+    /** 剩余强制绕行 tick */
+    private static int avoidTicks;
+    /** 前方连续畅通 tick */
+    private static int avoidClearTicks;
+    /** 绕行期间连续几乎不动的 tick */
+    private static int avoidStallTicks;
+    private static double avoidLastX;
+    private static double avoidLastZ;
+    /** 模式 4：机位由玩家手动控制；三个参数跨旅程保留，调好一次后面继续用 */
+    private static boolean freeCamera;
+    private static float freeYaw = FREE_YAW_DEFAULT;
+    private static float freePitch = FREE_PITCH_DEFAULT;
+    private static double freeDistance = FREE_DISTANCE_DEFAULT;
 
     private CinematicJourney() {}
 
@@ -177,10 +229,15 @@ public final class CinematicJourney {
         double distance = Math.max(destination.distance, pathLength(anchors));
 
         int configured = CinematicConfig.cameraCount();
-        continuous = configured == 1;
+        // 模式 4 与模式 1 一样全程连续行走（不分段瞬移），但机位不自动切换、由玩家接管
+        freeCamera = configured == 4;
+        continuous = configured == 1 || freeCamera;
         List<CinematicShot> plan;
         int[] starts;
-        if (continuous) {
+        if (freeCamera) {
+            plan = buildFreeCameraShot(anchors);
+            starts = new int[0];
+        } else if (continuous) {
             plan = buildContinuousShots(anchors);
             starts = new int[0];
         } else {
@@ -224,6 +281,7 @@ public final class CinematicJourney {
         stallTicks = 0;
         wasRidingBoat = false;
         shoreJumpTicks = 0;
+        resetAvoidance();
         lastJumpX = mc.player.getX();
         lastJumpZ = mc.player.getZ();
         travelYaw = mc.player.getYRot();
@@ -276,19 +334,23 @@ public final class CinematicJourney {
             finish(false);
             return;
         }
+        waterVisual = isWaterNow(mc.level, player);
 
         // 朝向指向当前目标锚点；yaw = atan2(-dx, dz)（原版 forward = (-sin y, 0, cos y)）
         Vec3 aim = targetAnchorPos();
         double dx = aim.x - player.getX();
         double dz = aim.z - player.getZ();
         float desired = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        // 局部避障：前方有树干 / 墙等高障碍时提前偏航绕开，不再怼着树走
+        desired = applyObstacleAvoidance(mc.level, player, desired);
         float current = player.getYRot();
         float delta = (float) Mth.wrapDegrees((double) (desired - current));
-        travelYaw = current + Mth.clamp(delta, -MAX_TURN_PER_TICK, MAX_TURN_PER_TICK);
+        // 绕行时允许稍快转向，避免还没转过去就贴上障碍；仍是平滑转向不是硬设
+        float maxTurn = avoidTicks > 0 ? 11.0F : MAX_TURN_PER_TICK;
+        travelYaw = current + Mth.clamp(delta, -maxTurn, maxTurn);
         player.setYRot(travelYaw);
         player.setXRot(0.0F);
 
-        waterVisual = isWaterNow(mc.level, player);
         updateSwimGravity(mc.level, player);
         updateJump(player);
         // 服务端在抵岸时下船、回收船并把玩家放到陆地：检测到「刚离开船」
@@ -317,6 +379,7 @@ public final class CinematicJourney {
     public static void finish(boolean skip) {
         if (!active) return;
         active = false;
+        freeCamera = false;
         smoothCameraPos = null;
         currentFov = 0.0F;
         waterVisual = false;
@@ -326,6 +389,7 @@ public final class CinematicJourney {
         stallTicks = 0;
         wasRidingBoat = false;
         shoreJumpTicks = 0;
+        resetAvoidance();
         forceStopInput = true;
         Minecraft mc = Minecraft.getInstance();
         mc.options.setCameraType(previousCameraType);
@@ -404,6 +468,135 @@ public final class CinematicJourney {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 局部避障（只在陆地步行时生效；乘船 / 游泳交给原版物理）
+    // ------------------------------------------------------------------
+
+    /**
+     * 前方有树干、栅栏、墙、树叶等【两层以上】实体阻挡时，选更空的一侧偏航绕开。
+     *
+     * 旧逻辑只把 yRot 指向路径锚点，遇到树就一直怼着走、靠 updateJump 徒劳地跳。
+     * 这里不改路径锚点、不瞬移，只给目标朝向叠加一个偏航角，移动仍由
+     * KeyboardInputMixin 注入的真实 Input 驱动原版物理，摆腿 / 转向动画照常。
+     * 单层阻挡（1 格台阶）不算高障碍，仍交给 updateJump() 跳上去。
+     */
+    private static float applyObstacleAvoidance(ClientLevel level, LocalPlayer player, float desired) {
+        if (waterVisual || player.getVehicle() != null || !player.onGround()) {
+            resetAvoidance();
+            return desired;
+        }
+
+        // 两条射线：当前实际朝向（会不会撞上）+ 去往锚点的直线（树是否还挡在路径上）。
+        // 只有两者都畅通一段时间才回正，避免刚让开一点就又怼回去、左右摇摆。
+        boolean blocked = frontBlocked(level, player, player.getYRot())
+                || frontBlocked(level, player, desired);
+        if (blocked) {
+            avoidClearTicks = 0;
+            if (avoidTicks <= 0 || avoidSign == 0) {
+                avoidSign = chooseAvoidSide(level, player, player.getYRot());
+                avoidTicks = AVOID_HOLD_TICKS;
+                avoidStallTicks = 0;
+                avoidLastX = player.getX();
+                avoidLastZ = player.getZ();
+            }
+        } else {
+            avoidClearTicks++;
+        }
+
+        if (avoidTicks <= 0) {
+            resetAvoidance();
+            return desired;
+        }
+
+        // 绕行方向也走不动（选错边 / 被夹住）：换另一侧再试
+        double dx = player.getX() - avoidLastX;
+        double dz = player.getZ() - avoidLastZ;
+        avoidLastX = player.getX();
+        avoidLastZ = player.getZ();
+        if (dx * dx + dz * dz < 4.0E-4) avoidStallTicks++;
+        else avoidStallTicks = 0;
+        if (avoidStallTicks >= AVOID_STALL_TICKS) {
+            avoidSign = -avoidSign;
+            avoidTicks = AVOID_HOLD_TICKS;
+            avoidStallTicks = 0;
+            avoidClearTicks = 0;
+        }
+
+        avoidTicks--;
+        if (!blocked && avoidClearTicks >= AVOID_CLEAR_TICKS) {
+            avoidTicks = Math.min(avoidTicks, 3);
+        }
+        if (avoidTicks <= 0) {
+            resetAvoidance();
+            return desired;
+        }
+
+        // 偏角随绕行推进从 55° 收敛到 32°，绕过后自然回到路径方向
+        float progress = 1.0F - (float) avoidTicks / (float) AVOID_HOLD_TICKS;
+        float angle = AVOID_TURN + (AVOID_TURN_MIN - AVOID_TURN) * Mth.clamp(progress, 0.0F, 1.0F);
+        return desired + avoidSign * angle;
+    }
+
+    /** 沿指定朝向探测前方 0.9~2.6 格，是否有 >=2 层实体阻挡（脚 / 头 / 头顶）。 */
+    private static boolean frontBlocked(ClientLevel level, LocalPlayer player, float yaw) {
+        double rad = Math.toRadians(yaw);
+        double fx = -Math.sin(rad);
+        double fz = Math.cos(rad);
+        double y = player.getY();
+        for (double d = AVOID_PROBE_MIN; d <= AVOID_PROBE_MAX; d += AVOID_PROBE_STEP) {
+            double x = player.getX() + fx * d;
+            double z = player.getZ() + fz * d;
+            int layers = 0;
+            for (int dy = 0; dy <= 2; dy++) {
+                if (isBlocking(level, x, y + dy + 0.05, z)) layers++;
+            }
+            if (layers >= 2) return true;
+        }
+        return false;
+    }
+
+    /** 选更空的一侧绕行：向左右各偏 AVOID_TURN 探测，阻挡越少惩罚越低。 */
+    private static int chooseAvoidSide(ClientLevel level, LocalPlayer player, float yaw) {
+        double left = sidePenalty(level, player, yaw - AVOID_TURN);
+        double right = sidePenalty(level, player, yaw + AVOID_TURN);
+        if (Math.abs(left - right) < 0.01) return avoidSign != 0 ? avoidSign : 1;
+        return left < right ? -1 : 1;
+    }
+
+    private static double sidePenalty(ClientLevel level, LocalPlayer player, float yaw) {
+        double rad = Math.toRadians(yaw);
+        double fx = -Math.sin(rad);
+        double fz = Math.cos(rad);
+        double y = player.getY();
+        double penalty = 0.0;
+        for (double d = 1.0; d <= 3.4; d += 0.6) {
+            for (int dy = 0; dy <= 2; dy++) {
+                if (isBlocking(level, player.getX() + fx * d, y + dy + 0.05,
+                        player.getZ() + fz * d)) {
+                    penalty += (4.0 - d) * 0.5;
+                }
+            }
+        }
+        return penalty;
+    }
+
+    /** 单个方块是否阻挡玩家：空气、流体、无碰撞箱的花草都不算。 */
+    private static boolean isBlocking(ClientLevel level, double x, double y, double z) {
+        BlockPos pos = BlockPos.containing(x, y, z);
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir() || !state.getFluidState().isEmpty()) return false;
+        return !state.getCollisionShape(level, pos).isEmpty();
+    }
+
+    private static void resetAvoidance() {
+        avoidSign = 0;
+        avoidTicks = 0;
+        avoidClearTicks = 0;
+        avoidStallTicks = 0;
+        avoidLastX = 0.0;
+        avoidLastZ = 0.0;
+    }
+
     /**
      * 由 KeyboardInputMixin 在 TAIL 注入 Input.jumping。
      * 游泳时不再注入上浮：重力已在 EntityGravityMixin 里暂时移除，
@@ -443,11 +636,17 @@ public final class CinematicJourney {
         if (active) setHintsEnabled(!showHints);
     }
 
-    /** 每次开始旅程时从 config 刷新显示偏好（手动改 toml 也会在下次传送生效）。 */
+    /** 小键盘4：切换自动镜头避障，结果写回 config，后续传送与重启都保持。 */
+    public static void toggleCameraAvoidance() {
+        if (active) setCameraAvoidanceEnabled(!cameraAvoidance);
+    }
+
+    /** 每次开始旅程时从 config 刷新显示 / 相机偏好（手动改 toml 也会在下次传送生效）。 */
     public static void refreshDisplayPrefs() {
         if (!CinematicConfig.isLoaded()) return;
         showHints = CinematicConfig.showHints();
         letterbox = CinematicConfig.letterbox();
+        cameraAvoidance = CinematicConfig.cameraAvoidance();
     }
 
     /** 设置右下角提示：更新运行时状态并写回 config（小键盘3 / hints 指令共用）。 */
@@ -460,6 +659,12 @@ public final class CinematicJourney {
     public static boolean setLetterboxEnabled(boolean value) {
         letterbox = value;
         return CinematicConfig.setLetterbox(value);
+    }
+
+    /** 设置自动镜头避障：更新运行时状态并写回 config（小键盘4 / avoidance 指令共用）。 */
+    public static boolean setCameraAvoidanceEnabled(boolean value) {
+        cameraAvoidance = value;
+        return CinematicConfig.setCameraAvoidance(value);
     }
 
     public static void skip() {
@@ -829,8 +1034,13 @@ public final class CinematicJourney {
         return new Vec3(-forward.z, 0.0, forward.x);
     }
 
-    /** 视线遮挡检测：从玩家眼睛向候选机位发 5 条偏移射线，把相机拉回墙前。 */
+    /**
+     * 视线遮挡检测：从玩家眼睛向候选机位发 5 条偏移射线，把相机拉回墙前。
+     * 自动镜头避障关闭（小键盘4 / config cameraAvoidance=false）时直接返回候选机位，
+     * 机位严格按预设（或模式4 玩家手动设定）放置，不再为了避免穿墙而自动拉近。
+     */
     private static Vec3 safeCameraPos(Minecraft mc, LocalPlayer player, Vec3 eye, Vec3 site) {
+        if (!cameraAvoidance) return site;
         double length = eye.distanceTo(site);
         if (length < 0.15) return eye;
         double fraction = 1.0;
@@ -869,6 +1079,10 @@ public final class CinematicJourney {
         Vec3 side = flank(course);
 
         Vec3 feet = player.getPosition(partial);
+        // 模式 4：忽略自动机位，改用玩家手动控制的轨道相机
+        if (freeCamera) {
+            return freeCameraPose(mc, player, feet, cameraYaw);
+        }
         Vec3 aim = feet.add(0.0, shot.aimHeight(), 0.0).add(course.scale(shot.lead()));
 
         double drift = (progress - 0.5) * 1.8;
@@ -907,8 +1121,97 @@ public final class CinematicJourney {
 
     public static String getShotName() {
         if (!active || shots.isEmpty()) return "";
+        if (freeCamera) return "自由机位";
         int s = shots.get(Mth.clamp(shotIndex, 0, shots.size() - 1)).style();
         return s >= 0 && s < SHOT_NAMES.length ? SHOT_NAMES[s] : "";
+    }
+
+    // ------------------------------------------------------------------
+    // 模式 4：自由相机（镜头计划 / 位姿 / 输入 / 状态）
+    // ------------------------------------------------------------------
+
+    /**
+     * 单段镜头覆盖全程：不切镜、不随机换机位，实际结束靠 arrivedAtDestination。
+     * duration 取 24000 tick（与连续模式上限一致）只给镜头计时一个足够大的上限。
+     */
+    private static List<CinematicShot> buildFreeCameraShot(List<BlockPos> anchors) {
+        BlockPos startAnchor = anchors.isEmpty() ? BlockPos.ZERO : anchors.get(0);
+        float[] dir = anchorDirection(anchors, 0);
+        return List.of(new CinematicShot(startAnchor, 24000, dir[0], dir[1], false,
+                CinematicShot.SHOT_WIDE, 0.0F, 0.0F, 2.0F, FREE_FOV, 0.0F,
+                (float) FREE_AIM_HEIGHT));
+    }
+
+    /**
+     * 轨道式自由相机：相对玩家行进方向偏 freeYaw、抬 freePitch、距瞄点 freeDistance。
+     * 瞄点固定在玩家胸口，所以 Alt+鼠标 = 绕着玩家转 / 抬高降低机位，
+     * Alt+滚轮 = 拉近拉远。仍走 safeCameraPos（受自动镜头避障开关控制）与低通平滑。
+     */
+    private static CameraPose freeCameraPose(Minecraft mc, LocalPlayer player,
+                                             Vec3 feet, float baseYaw) {
+        float rad = (float) Math.toRadians(baseYaw + freeYaw);
+        Vec3 dir = new Vec3(-Mth.sin(rad), 0.0, Mth.cos(rad));
+        Vec3 aim = feet.add(0.0, FREE_AIM_HEIGHT, 0.0);
+        double pitch = Math.toRadians(freePitch);
+        double horizontal = freeDistance * Math.cos(pitch);
+        double vertical = freeDistance * Math.sin(pitch);
+        Vec3 site = aim.subtract(dir.scale(horizontal)).add(0.0, vertical, 0.0);
+        Vec3 eye = feet.add(0.0, 1.46, 0.0);
+        Vec3 target = safeCameraPos(mc, player, eye, site);
+        if (smoothCameraPos == null) {
+            smoothCameraPos = target;
+        } else {
+            smoothCameraPos = smoothCameraPos.lerp(target, CAMERA_SMOOTH);
+        }
+        Vec3 cam = smoothCameraPos;
+        Vec3 look = aim.subtract(cam);
+        float yaw = (float) Math.toDegrees(Math.atan2(-look.x, look.z));
+        float pit = (float) (-Math.toDegrees(Math.atan2(look.y, Math.hypot(look.x, look.z))));
+        return new CameraPose(cam, yaw, pit);
+    }
+
+    /** Alt + 鼠标移动（由 MouseHandlerMixin 传入本帧位移）：左右环绕、上下俯仰。 */
+    public static void adjustFreeCamera(double dx, double dy) {
+        if (!active || !freeCamera) return;
+        freeYaw = (float) Mth.wrapDegrees(freeYaw + dx * FREE_YAW_PER_PIXEL);
+        freePitch = (float) Mth.clamp(freePitch - dy * FREE_PITCH_PER_PIXEL,
+                FREE_PITCH_MIN, FREE_PITCH_MAX);
+    }
+
+    /** Alt + 滚轮：向上滚拉近、向下滚拉远（由 CinematicClientEvents 调用）。 */
+    public static void adjustFreeDistance(double scrollDelta) {
+        if (!active || !freeCamera) return;
+        freeDistance = Mth.clamp(freeDistance - scrollDelta * FREE_DISTANCE_PER_SCROLL,
+                FREE_DISTANCE_MIN, FREE_DISTANCE_MAX);
+    }
+
+    /** 直接查 GLFW 按键状态：电影期间按键事件被吞掉也能读到修饰键。 */
+    public static boolean isAltDown() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.getWindow() == null) return false;
+        long w = mc.getWindow().getWindow();
+        return InputConstants.isKeyDown(w, InputConstants.KEY_LALT)
+                || InputConstants.isKeyDown(w, InputConstants.KEY_RALT);
+    }
+
+    public static boolean isFreeCameraActive() {
+        return active && freeCamera;
+    }
+
+    public static boolean isFreeCamera() {
+        return freeCamera;
+    }
+
+    public static float getFreeYaw() {
+        return freeYaw;
+    }
+
+    public static float getFreePitch() {
+        return freePitch;
+    }
+
+    public static double getFreeDistance() {
+        return freeDistance;
     }
 
     // ------------------------------------------------------------------
@@ -925,6 +1228,11 @@ public final class CinematicJourney {
 
     public static boolean isShowHints() {
         return showHints;
+    }
+
+    /** 自动镜头避障是否开启（HUD / 指令 report 用）。 */
+    public static boolean isCameraAvoidance() {
+        return cameraAvoidance;
     }
 
     public static boolean isRunning() {
@@ -966,6 +1274,8 @@ public final class CinematicJourney {
 
     /** 切镜转场：分段模式用较柔和的黑场；连续模式切得更频繁，用轻一些的半透明转场。 */
     public static float getShotFade() {
+        // 自由相机不切镜，不该有机位转场黑场
+        if (freeCamera) return 0.0F;
         float edge = continuous ? 0.05F : 0.12F;
         float fadeIn = 1.0F - Mth.clamp(shotProgress / edge, 0.0F, 1.0F);
         float fadeOut = Mth.clamp((shotProgress - (1.0F - edge)) / edge, 0.0F, 1.0F);
@@ -977,6 +1287,8 @@ public final class CinematicJourney {
         String text;
         if (waterVisual) {
             text = hasBoat ? "乘船航行" : "游泳前进";
+        } else if (avoidTicks > 0) {
+            text = (running ? "奔跑赶路" : "徒步行走") + " · 绕行避障";
         } else {
             text = running ? "奔跑赶路" : "徒步行走";
         }

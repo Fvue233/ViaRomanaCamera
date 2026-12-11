@@ -15,11 +15,16 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.item.BoatItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.entity.EntityTypeTest;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
@@ -51,6 +56,10 @@ import net.neoforged.neoforge.event.tick.PlayerTickEvent;
  *     【关键 3】无船游泳时暂时移除重力：服务端 setNoGravity(true)，客户端由
  *     EntityGravityMixin 拦截 isNoGravity()。否则服务端自己会按重力慢慢下沉，
  *     与客户端位置打架；双端无重力后人就稳定停在水面，不需要靠跳跃键上浮。
+ *
+ *  3) 寻路期间取消敌对生物仇恨：每 tick 清掉附近怪物已锁定的目标（含 Brain 的
+ *     ATTACK_TARGET / ANGRY_AT 记忆），并由 MobTargetingMixin 在目标选择层拒绝
+ *     把旅程中的玩家列为攻击目标、CinematicInvulnerableMixin 兜底免伤。
  */
 @EventBusSubscriber(modid = ViaRomanaCamera.MODID)
 public final class CinematicServerSession {
@@ -68,6 +77,10 @@ public final class CinematicServerSession {
     private static final int ASHORE_MIN_WATER_TICKS = 15;
     /** 上岸落点与当前高度的最大落差，避免把玩家瞬移到高崖上 */
     private static final double MAX_SHORE_HEIGHT_DELTA = 2.5;
+    /** 每 tick 清理仇恨的半径（格）；覆盖怪物常见追击范围，开销限于该 AABB 内实体 */
+    private static final double HOSTILE_CLEAR_RADIUS = 32.0;
+    /** Brain 异常情况只警告一次，避免每 tick 刷屏 */
+    private static boolean brainWarned;
 
     private final ServerPlayer player;
     private final List<CinematicShot> shots;
@@ -126,7 +139,16 @@ public final class CinematicServerSession {
         }
     }
 
-    /** 每 tick 维护水路状态，并做失效清理（死亡 / 离开 / 断线）。 */
+    /**
+     * 供 common mixin 查询：该实体是否是【正在电影旅程中】的服务端玩家。
+     * 无状态时延 —— 会话 cleanup 后立即返回 false，怪物可以重新正常锁定玩家。
+     * 客户端的 LocalPlayer 不是 ServerPlayer，天然不会命中。
+     */
+    public static boolean isTravelling(Entity entity) {
+        return entity instanceof ServerPlayer player && SESSIONS.containsKey(player.getUUID());
+    }
+
+    /** 每 tick 维护水路状态、仇恨清理，并做失效清理（死亡 / 离开 / 断线）。 */
     @SubscribeEvent
     public static void onPlayerTick(PlayerTickEvent.Post event) {
         if (!(event.getEntity() instanceof ServerPlayer player) || player.level().isClientSide()) return;
@@ -137,7 +159,65 @@ public final class CinematicServerSession {
             SESSIONS.remove(player.getUUID());
             return;
         }
+        session.clearHostileTargets();
         session.tickWater();
+    }
+
+    /**
+     * 取消敌对生物仇恨：目标选择层（MobTargetingMixin）只会阻止【新】锁定，
+     * 已经咬住玩家的怪物不会每 tick 重选目标，所以还要主动清掉现有目标。
+     * Goal 系怪物用 Mob.target 字段；Brain 系（猪灵 / 监守者等）用记忆模块，
+     * 一并擦除 ATTACK_TARGET 与 ANGRY_AT，否则擦了 target 下一 tick 又从记忆恢复。
+     *
+     * 【关键】不能用 Brain.getMemory(type)：1.21.1 里它对【未注册】该记忆模块的
+     * Brain 直接抛 IllegalStateException("Unregistered memory fetched: ...")。
+     * 每种生物的 memories 集合由各自 BrainProvider 决定，绝大多数普通怪物并没有
+     * 注册 ATTACK_TARGET / ANGRY_AT —— 整合包里一进电影就 Ticking player 崩溃。
+     * isMemoryValue() 先走 hasMemoryValue() -> checkMemory()，未注册返回 false，
+     * 是安全的判定入口；eraseMemory() 内部用 containsKey 判断，未注册直接忽略。
+     */
+    private void clearHostileTargets() {
+        ServerLevel level = player.serverLevel();
+        double r = HOSTILE_CLEAR_RADIUS;
+        AABB area = new AABB(player.getX() - r, player.getY() - r, player.getZ() - r,
+                player.getX() + r, player.getY() + r, player.getZ() + r);
+        List<Mob> mobs = level.getEntities(EntityTypeTest.forClass(Mob.class), area,
+                this::targetsPlayer);
+        for (Mob mob : mobs) {
+            if (mob.getTarget() == player) mob.setTarget(null);
+            try {
+                Brain<?> brain = mob.getBrain();
+                if (brain.isMemoryValue(MemoryModuleType.ATTACK_TARGET, player)) {
+                    brain.eraseMemory(MemoryModuleType.ATTACK_TARGET);
+                }
+                if (brain.isMemoryValue(MemoryModuleType.ANGRY_AT, player.getUUID())) {
+                    brain.eraseMemory(MemoryModuleType.ANGRY_AT);
+                }
+            } catch (RuntimeException e) {
+                // 整合包里可能有 mod 魔改 Brain；降级为只清 Mob.target，绝不崩服
+                if (!brainWarned) {
+                    brainWarned = true;
+                    ViaRomanaCamera.LOGGER.warn(
+                            "[Via Romana Camera] 清理 Brain 仇恨记忆时异常，已降级为清 Mob.target: {}",
+                            e.toString());
+                }
+            }
+        }
+    }
+
+    /**
+     * 过滤谓词：Mob 是否锁定 / 记恨当前玩家。只用 Brain 的安全 API。
+     * 整合包里可能有 mod 魔改 Brain，这里再兜一层异常，避免每 tick 崩服。
+     */
+    private boolean targetsPlayer(Mob mob) {
+        if (mob.getTarget() == player) return true;
+        try {
+            Brain<?> brain = mob.getBrain();
+            return brain.isMemoryValue(MemoryModuleType.ATTACK_TARGET, player)
+                    || brain.isMemoryValue(MemoryModuleType.ANGRY_AT, player.getUUID());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     /** 分段模式：切镜时定位到该段的 Via 路径锚点，一次即可。 */

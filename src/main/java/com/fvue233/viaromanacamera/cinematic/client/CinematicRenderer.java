@@ -52,8 +52,21 @@ public final class CinematicRenderer {
         lines.add(hint("[小键盘3]", " 提示显示   ",
                 CinematicJourney.isShowHints() ? "开" : "关",
                 CinematicJourney.isShowHints() ? ChatFormatting.GREEN : ChatFormatting.GRAY));
+        lines.add(hint("[小键盘4]", " 镜头避障   ",
+                CinematicJourney.isCameraAvoidance() ? "开" : "关",
+                CinematicJourney.isCameraAvoidance() ? ChatFormatting.GREEN : ChatFormatting.GRAY));
         lines.add(hint("[ESC]", " 跳过电影视角", "", ChatFormatting.WHITE));
-        String shotLabel = CinematicJourney.isContinuous() ? "机位" : "镜头";
+        if (CinematicJourney.isFreeCamera()) {
+            lines.add(hint("[Alt+鼠标]", " 相机方向   ",
+                    (int) CinematicJourney.getFreeYaw() + "° / "
+                            + (int) CinematicJourney.getFreePitch() + "°",
+                    ChatFormatting.WHITE));
+            lines.add(hint("[Alt+滚轮]", " 前后距离   ",
+                    (Math.round(CinematicJourney.getFreeDistance() * 10.0) / 10.0) + "m",
+                    ChatFormatting.WHITE));
+        }
+        String shotLabel = CinematicJourney.isFreeCamera() ? "自由镜头"
+                : CinematicJourney.isContinuous() ? "机位" : "镜头";
         lines.add(Component.literal(shotLabel + " ")
                 .withStyle(ChatFormatting.GRAY)
                 .append(Component.literal((CinematicJourney.getShotIndex() + 1) + " / " + CinematicJourney.getShotCount())

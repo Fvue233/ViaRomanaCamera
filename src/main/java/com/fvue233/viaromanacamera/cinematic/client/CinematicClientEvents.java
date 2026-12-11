@@ -47,8 +47,13 @@ public final class CinematicClientEvents {
         if (CinematicJourney.isActive()) event.setCanceled(true);
     }
 
+    /** 模式 4 按住 Alt + 滚轮调前后距离；电影期间滚轮一律吞掉，避免 GUI 缩放等干扰。 */
     @SubscribeEvent
     public static void onMouseScroll(InputEvent.MouseScrollingEvent event) {
-        if (CinematicJourney.isActive()) event.setCanceled(true);
+        if (!CinematicJourney.isActive()) return;
+        if (CinematicJourney.isFreeCameraActive() && CinematicJourney.isAltDown()) {
+            CinematicJourney.adjustFreeDistance(event.getScrollDeltaY());
+        }
+        event.setCanceled(true);
     }
 }
